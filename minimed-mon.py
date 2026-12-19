@@ -40,6 +40,7 @@
 #    31/03/2025 - Fix regression bug in DST handling
 #    01/09/2026 - Porting to UIFlow2
 #    02/11/2026 - Improve initial device configuration procedure
+#    24/11/2026 - Various bug fixes
 #
 #
 #  Copyright 2021-2026, Ondrej Wisniewski
@@ -56,7 +57,7 @@
 #  GNU General Public License for more details.
 #
 #  You should have received a copy of the GNU General Public License
-#  along with crelay.  If not, see <http://www.gnu.org/licenses/>.
+#  along with this program. If not, see <http://www.gnu.org/licenses/>.
 #
 ###############################################################################
 
@@ -70,7 +71,7 @@ import time
 import ntptime
 from hardware import Timer
 if sys.platform == "esp32":
-   import esp
+   import esp32
    import machine
    import network
    import socket
@@ -85,7 +86,7 @@ else:
 #
 #################################################
 
-VERSION = "2.1"
+VERSION = "2.2"
 
 # Default configuration parameters
 DEFAULT_NTP_SERVER = "pool.ntp.org"
@@ -109,6 +110,8 @@ TIMER0_PERIOD_S = 3600 # NTP time sync
 TIMER1_PERIOD_S = 10   # Screen time update
 TIMER2_PERIOD_S = 60   # Screen pump data update
 TIMER3_PERIOD_S = 15   # Bright screen timeout
+
+WLAN_CONNECTION_TMO_S = 30
 
 
 #################################################
@@ -155,7 +158,6 @@ dstDelta      = 0
 lastUpdateTm  = 0
 lastAlarmId   = None
 lastAlarmMsg  = None
-lastErrorMsg  = None
 lastStatusMsg = None
 lastApMsg     = None
 lastApImg     = None
@@ -441,6 +443,7 @@ def web_page_success():
 def get_url_param(url,param):
    try:
       value = url.split("?")[1].split(param+"=")[1].split("&")[0]
+      # FIXME: handle URL-encoded data by using a decoder
    except IndexError:
       value = None
    return value
@@ -477,7 +480,7 @@ def do_access_point(ntpserver,timezone,proxyport):
       for net in netlist:
          ssidlist.append((net[0].decode(),net[3]))
    else:
-      ssidlist = ("no network found", 0)
+      ssidlist.append(("no network found", 0))
    # Start access point
    ap = network.WLAN(network.AP_IF)
    ap.active(True)
@@ -488,7 +491,7 @@ def do_access_point(ntpserver,timezone,proxyport):
 
    # Wait for client to connect
    while ap.isconnected() == False:
-       pass
+      time.sleep_ms(100)
    do_ap_msg("WIFI connection established\nLoad address %s in web browser" % (AP_ADDR), "qrcode-apurl.png")
 
    # Get device parameters via Web GUI
@@ -500,17 +503,21 @@ def do_access_point(ntpserver,timezone,proxyport):
       # Get request
       conn,addr = s.accept()
       request = str(conn.recv(1024))
-      rmethod  = request.split()[0]
-      rurl     = request.split()[1]
-      rheaders = request.split()[2]
+      rlist = request.split()
+      if len(rlist) < 3:
+         conn.close()
+         continue
+      rmethod  = rlist[0]
+      rurl     = rlist[1]
+      #rheaders = rlist[2]
       print("request: %s\n" % (request))
       #print("rmethod: %s\n" % (rmethod))
       print("rurl: %s\n" % (rurl))
 
       # Send response headers
-      conn.send('HTTP/1.1 200 OK\n')
-      conn.send('Content-Type: text/html\n')
-      conn.send('Connection: close\n\n')
+      conn.send('HTTP/1.1 200 OK\r\n')
+      conn.send('Content-Type: text/html\r\n')
+      conn.send('Connection: close\r\n\n')
 
       if rurl.find("/m5config") != -1:
          # Get input parameters from request
@@ -554,7 +561,7 @@ def do_access_point(ntpserver,timezone,proxyport):
    try:
       timezone = int(timezone1) * int(timezone2)
       nvs.set_i8('timezone', timezone)
-   except:
+   except Exception:
       print("invalid time zone, saving default")
       nvs.set_i8('timezone', DEFAULT_TIME_ZONE)
    time.sleep_ms(100)
@@ -564,9 +571,9 @@ def do_access_point(ntpserver,timezone,proxyport):
 
    try:
       nvs.set_u16('proxyport', int(proxyport))
-   except:
+   except Exception:
       print("invalid proxy port, saving default")
-      nvs.set_u16(DEFAULT_PROXY_PORT)
+      nvs.set_u16('proxyport', DEFAULT_PROXY_PORT)
    time.sleep_ms(100)
 
    nvs.commit()
@@ -632,7 +639,7 @@ def wlan_connect(wifissid, wifipass):
       while not w.isconnected():
          time.sleep_ms(1000)
          ctimeout += 1
-         if ctimeout > 5:
+         if ctimeout > WLAN_CONNECTION_TMO_S:
             break
       if not w.isconnected():
          w.active(False)
@@ -727,7 +734,6 @@ def sensor_age_icon(rem_hours, sensor_state):
 
 def time_delta():
    global lastUpdateTm
-   global dstDelta
    dt_bgc = 0x000000
 
    if lastUpdateTm > 0:
@@ -760,18 +766,18 @@ def convert_datetimestr_to_epoch(datetimestr):
       mon  = int(d.split('-')[1])
       day  = int(d.split('-')[2])
       hour = int(t.split(':')[0])
-      min  = int(t.split(':')[1])
+      mins = int(t.split(':')[1])
       sec  = int(t.split(':')[2])
-      #print("%d-%d-%d %d:%d:%d"%(year,mon,day,hour,min,sec))
-      return time.mktime((year,mon,day,hour,min,sec,0,0,dstDelta))
-   except:
+      #print("%d-%d-%d %d:%d:%d"%(year,mon,day,hour,mins,sec))
+      return time.mktime((year,mon,day,hour,mins,sec,0,0,dstDelta))
+   except Exception:
       return 0
 
 def getFaultStr(faultId):
    try:
-      faultStr = faultIdTable[faultIdMapping[faultId.zfill(3)]]
+      faultStr = faultIdTable[faultIdMapping[str(faultId).zfill(3)]]
    except KeyError:
-      faultStr = "Unknow error code %s" % faultId
+      faultStr = "Unknown error code %s" % faultId
    print("faultStr = %s" % faultStr)
    return faultStr
 
@@ -810,7 +816,7 @@ def handle_alarm(lastAlarm):
                sndfile = FLASH_WAV+"sound_alert.wav"
             Speaker.playWavFile(sndfile)
          lastAlarmId = lastAlarm["GUID"]
-   except:
+   except Exception:
       pass
 
 
@@ -826,7 +832,7 @@ def handle_ntpsync(ntpserver):
    ntptime.host = ntpserver
    try:
       ntptime.settime()
-   except:
+   except Exception:
       # TODO: show somehow that time is not synced
       pass
 
@@ -850,7 +856,7 @@ def handle_timeupdate():
       labelLastData.set_text(td[0])
       labelLastData.set_bg_color(lv.color_hex(td[1]), 255, lv.PART.MAIN | lv.STATE.DEFAULT)
       labelLastData.align_to(page1, lv.ALIGN.BOTTOM_MID, 0, 0)
-   except:
+   except Exception:
       pass
 
 
@@ -871,7 +877,6 @@ def handle_devstatusupdate():
    if sys.platform == "esp32":
       # Set Wifi icon according to signal strength
       if wlan.isconnected():
-         hidden = False
          rssi = wlan.status("rssi")
          if rssi > -50:
             bars = 4
@@ -887,6 +892,7 @@ def handle_devstatusupdate():
          imageWifi.set_flag(lv.obj.FLAG.HIDDEN,False)
       else:
          imageWifi.set_flag(lv.obj.FLAG.HIDDEN,True)
+         # FIXME: should we try to reconnect here?
 
 
 #################################################
@@ -896,8 +902,7 @@ def handle_devstatusupdate():
 #################################################
 
 def handle_pumpdataupdate(proxyaddr, proxyport):
-   global page1, page1, page2, imageBattery, imageReservoir, imageSensorConn, imageDrop, imageSage, imageShield, imageBanner, labelBglValue, labelBglUnit, labelActInsValue, labelActIns, labelTime, labelLastData, labelSage, timer0, timer1, timer2, timer3
-   global lastErrorMsg
+   global page1, page2, imageBattery, imageReservoir, imageSensorConn, imageDrop, imageSage, imageShield, imageBanner, labelBglValue, labelBglUnit, labelActInsValue, labelActIns, labelTime, labelLastData, labelSage, timer0, timer1, timer2, timer3
    global lastStatusMsg
    global lastUpdateTm
    global dstDelta
@@ -908,10 +913,10 @@ def handle_pumpdataupdate(proxyaddr, proxyport):
    
    # Get Minimed data from proxy via API
    try:
-      r = requests.get(proxy_url, headers={'Content-Type': 'application/json'}, timeout=20)
+      r = requests.get(proxy_url, headers={'Content-Type': 'application/json'}, timeout=10)
       jdata = r.json()
       print("status code: %d" % (r.status_code))
-   except:
+   except Exception:
       r = None
    
    if r != None and r.status_code == 200 and jdata != "":
@@ -963,7 +968,7 @@ def handle_pumpdataupdate(proxyaddr, proxyport):
                labelBasalRate.set_flag(lv.obj.FLAG.HIDDEN, False)
                labelBasalPatt.set_text(jdata["basal"]["activeBasalPattern"])
                labelBasalPatt.set_flag(lv.obj.FLAG.HIDDEN, False)
-            except:
+            except Exception:
                labelBasalRate.set_flag(lv.obj.FLAG.HIDDEN, True)
                labelBasalPatt.set_flag(lv.obj.FLAG.HIDDEN, True)
          else:
@@ -971,7 +976,7 @@ def handle_pumpdataupdate(proxyaddr, proxyport):
             labelBasalRate.set_flag(lv.obj.FLAG.HIDDEN, True)
             labelBasalPatt.set_flag(lv.obj.FLAG.HIDDEN, True)
          labelActInsValue.align_to(page1, lv.ALIGN.TOP_RIGHT, 0, 173)
-      except:
+      except Exception:
          pass
       
       try:
@@ -986,7 +991,7 @@ def handle_pumpdataupdate(proxyaddr, proxyport):
             if int(systemStatusTimeRemaining) > 0:
                status_txt = "%s (%d min)" % (status_txt, int(systemStatusTimeRemaining))
             lastStatusMsg = m5ui.M5Msgbox(title = status_txt, x=0, y=50, w=SCREEN_WIDTH, h=45, parent=page1)
-      except:
+      except Exception:
          if lastStatusMsg != None:
             lastStatusMsg.delete()
             lastStatusMsg = None
@@ -995,7 +1000,7 @@ def handle_pumpdataupdate(proxyaddr, proxyport):
          pumpBanner = jdata["pumpBannerState"][0]["type"]
          imageBanner.set_image(FLASH_IMG+"mm_banner_"+pumpBanner.lower()+".jpg")
          imageBanner.set_flag(lv.obj.FLAG.HIDDEN, False)
-      except:
+      except Exception:
          imageBanner.set_flag(lv.obj.FLAG.HIDDEN, True)
 
       ##### Screen 2 #####
@@ -1004,7 +1009,7 @@ def handle_pumpdataupdate(proxyaddr, proxyport):
          labelInTargetValue.set_text(str(jdata["timeInRange"])+" %")
          labelBelowTargetValue.set_text(str(jdata["belowHypoLimit"])+" %")
          labelAverageSgValue.set_text(str(jdata["averageSG"])+" mg/dl")
-      except:
+      except Exception:
          pass
 
 
@@ -1056,7 +1061,7 @@ def page_brightness(event):
 def btn_yes_event_handler(event_struct):
     global msgboxDelConf
     event = event_struct.code
-    if event == lv.EVENT.CLICKED and True:
+    if event == lv.EVENT.CLICKED:
         #print("Clicked YES")
         msgboxDelConf.delete()
         msgboxDelConf = None
@@ -1313,6 +1318,10 @@ if __name__ == '__main__':
       setup()
       while True:
          loop()
+         if sys.platform == "esp32":
+            time.sleep_ms(10)
+         else:
+            time.sleep(0.01)
    except (Exception, KeyboardInterrupt) as e:
       try:
          m5ui.deinit()
